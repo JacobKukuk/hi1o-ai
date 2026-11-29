@@ -73,7 +73,8 @@ export function buildMcp() {
       limit: z.number().int().min(1).max(100).optional(),
     },
   }, async ({ date, from, to, include_background, limit }) => {
-    const where = ["c.char_count >= 20"]; const p = [TZ];
+    const where = ["c.char_count >= 20"]; const p = [];
+    if (date || from || to) p.push(TZ);
     if (date) { p.push(resolveDay(date)); where.push(`(c.started_at at time zone $1)::date = $${p.length}::date`); }
     if (from) { p.push(resolveDay(from)); where.push(`(c.started_at at time zone $1)::date >= $${p.length}::date`); }
     if (to) { p.push(resolveDay(to)); where.push(`(c.started_at at time zone $1)::date <= $${p.length}::date`); }
