@@ -1,6 +1,7 @@
 import pg from "pg";
 
-export const TZ = process.env.TZ_NAME || "America/Los_Angeles";
+export let TZ = process.env.TZ_NAME || "America/Los_Angeles";
+export function setTZ(tz) { if (tz) TZ = tz; }
 export const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: process.env.DATABASE_URL?.includes("railway.internal") ? false : (process.env.PGSSL === "1" ? { rejectUnauthorized: false } : false),
@@ -78,6 +79,29 @@ export async function migrate() {
   );
   create index if not exists tasks_status on tasks(status, created_at desc);
 
+  create table if not exists settings(key text primary key, value text, updated_at timestamptz not null default now());
+
+  alter table speakers add column if not exists ai_name text;
+  alter table speakers add column if not exists ai_conf real;
+  alter table speakers add column if not exists ai_evidence text;
+  alter table conversations add column if not exists conv_key text;
+  alter table conversations add column if not exists kind text;
+  alter table conversations add column if not exists end_reason text;
+  create unique index if not exists conv_key_uniq on conversations(device, conv_key) where conv_key is not null;
+  alter table utterances add column if not exists gap_ms int;
+  alter table utterances add column if not exists quick_reply boolean not null default false;
+  alter table tasks add column if not exists bucket text not null default 'mine';
+  alter table tasks add column if not exists said_by text;
+  alter table tasks add column if not exists quote text;
+
+  create table if not exists conversation_chunks(
+    conversation_id bigint not null references conversations(id) on delete cascade,
+    idx int not null,
+    line_count int not null,
+    summary jsonb not null,
+    primary key(conversation_id, idx)
+  );
+
   create table if not exists day_recaps(
     device text not null,
     day date not null,
@@ -92,7 +116,7 @@ export async function migrate() {
 /** SQL expression for a person's display name (resolves merged ids). */
 export const SPEAKER_NAME = (alias = "u") => `
   coalesce(
-    (select s.name from speakers s
+    (select coalesce(case when s.ai_conf >= 0.8 and s.speaker_id <> 0 then s.ai_name end, s.name) from speakers s
       where s.device = ${alias}.device
         and s.speaker_id = coalesce((select a.to_id from speaker_alias a where a.device = ${alias}.device and a.from_id = ${alias}.speaker_id), ${alias}.speaker_id)),
     case when ${alias}.speaker_id is null or ${alias}.speaker_id < 0 then 'Unknown'
@@ -111,11 +135,16 @@ export function todayLocal() {
 /** Transcript lines for a conversation, readable by humans and models. */
 export async function transcript(convId) {
   const { rows } = await q(
-    `select u.at, u.text, u.speaker_conf, u.close, u.dist_conf, u.media, ${SPEAKER_NAME("u")} as who
+    `select u.at, u.text, u.speaker_conf, u.close, u.dist_conf, u.media, u.gap_ms, u.quick_reply, ${SPEAKER_NAME("u")} as who
        from utterances u where u.conversation_id = $1 order by u.at`, [convId]);
-  return rows.map((r) => {
-    const unsure = r.speaker_conf != null && r.speaker_conf < 0.6 ? "?" : "";
-    const dist = r.media ? " (media/TV)" : r.close == null ? "" : r.close ? " (close)" : " (distant)";
-    return `[${fmtTime(r.at)}] ${r.who}${unsure}${dist}: ${r.text}`;
-  });
+  return rows.map(transcriptLine);
+}
+
+/** One transcript line with flow cues: pauses, quick replies, uncertainty, distance. */
+export function transcriptLine(r, i) {
+  const unsure = r.speaker_conf != null && r.speaker_conf < 0.6 ? "?" : "";
+  const dist = r.media ? " (media/TV)" : r.close == null ? "" : r.close ? " (close)" : " (distant)";
+  const pause = r.gap_ms != null && r.gap_ms >= 45_000 ? `   … ${Math.round(r.gap_ms / 60_000) || "<1"} min pause …\n` : "";
+  const reply = r.quick_reply ? "↩ " : "";
+  return `${i > 0 ? pause : ""}[${fmtTime(r.at)}] ${r.who}${unsure}${dist}: ${reply}${r.text}`;
 }
